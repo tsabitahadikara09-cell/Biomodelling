@@ -1,363 +1,633 @@
-# Fuzzy Logic Controller AC (Mamdani max-min + centroid), logika ditulis dari nol tanpa NumPy
-# Y = Fan Speed, X1 = Temperature (C), X2 = Humidity (%)
-# Jalankan: streamlit run app.py   (butuh: pip install streamlit matplotlib)
+"hasil kali energi kedua sinyal. Nilai ini berada pada "
+"rentang -1 hingga +1. Interpretasi lag positif dan negatif "
+"mengikuti konvensi np.correlate yang digunakan aplikasi."
+)import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
-import matplotlib.pyplot as plt
 
+# =========================================================
+# KONFIGURASI APLIKASI
+# =========================================================
+st.set_page_config(
+    page_title="Gait Signal Analysis - Barbie Edition",
+    page_icon="💖",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-# ---------- Utilitas dasar ----------
-def interp(x, xp, fp):
-    # interpolasi linear sebagian, xp harus terurut naik
-    if x <= xp[0]:
-        return fp[0]
-    if x >= xp[-1]:
-        return fp[-1]
-    for i in range(len(xp) - 1):
-        if xp[i] <= x <= xp[i + 1]:
-            return fp[i] + (fp[i + 1] - fp[i]) * (x - xp[i]) / (xp[i + 1] - xp[i])
-
-
-def linspace(a, b, n):
-    return [a + (b - a) * i / (n - 1) for i in range(n)]
-
-
-def trapezoid(ys, xs):
-    # integral numerik metode trapesium
-    return sum((xs[i + 1] - xs[i]) * (ys[i] + ys[i + 1]) / 2 for i in range(len(xs) - 1))
-
-
-class MF:
-    def __init__(self, xp, fp):
-        self.xp, self.fp = xp, fp
-
-    def __call__(self, x):
-        return interp(x, self.xp, self.fp)
-
-
-# ---------- Membership function (Figure 1 & 2) ----------
-TEMP = {
-    "T_Low":  MF([0, 10, 20, 50], [1, 1, 0, 0]),
-    "T_Med":  MF([0, 15, 25, 35, 50], [0, 0, 1, 0, 0]),
-    "T_High": MF([0, 30, 40, 50], [0, 0, 1, 1]),
-}
-HUM = {
-    "H_Low":  MF([0, 20, 40, 100], [1, 1, 0, 0]),
-    "H_Med":  MF([0, 30, 50, 70, 100], [0, 0, 1, 0, 0]),
-    "H_High": MF([0, 60, 80, 100], [0, 0, 1, 1]),
-}
-FAN = {
-    "FS_Slow": MF([0, 1.0, 1.5, 3], [1, 1, 0, 0]),
-    "FS_Med":  MF([0, 1.0, 1.5, 2.0, 3], [0, 0, 1, 0, 0]),
-    "FS_Fast": MF([0, 1.5, 2.0, 3], [0, 0, 1, 1]),
-}
-
-# ---------- Rule base (Figure 3) ----------
-RULES = {
-    ("T_Low", "H_Low"): "FS_Slow",  ("T_Low", "H_Med"): "FS_Slow",  ("T_Low", "H_High"): "FS_Med",
-    ("T_Med", "H_Low"): "FS_Slow",  ("T_Med", "H_Med"): "FS_Med",   ("T_Med", "H_High"): "FS_Fast",
-    ("T_High", "H_Low"): "FS_Med",  ("T_High", "H_Med"): "FS_Fast", ("T_High", "H_High"): "FS_Fast",
-}
-
-
-# ---------- Inferensi Mamdani ----------
-def infer(temp, hum, n=3001):
-    y = linspace(0, 3, n)
-    # 1) Fuzzifikasi
-    mu_t = {k: f(temp) for k, f in TEMP.items()}
-    mu_h = {k: f(hum) for k, f in HUM.items()}
-    # 2) Evaluasi rule (AND = min)
-    fired = []
-    for (t, h), out in RULES.items():
-        w = min(mu_t[t], mu_h[h])
-        if w > 0:
-            fired.append((t, h, out, w))
-    # 3) Implikasi (clip) dan agregasi (max)
-    clipped = [[min(FAN[out](v), w) for v in y] for _, _, out, w in fired]
-    agg = [max(c[i] for c in clipped) for i in range(n)] if clipped else [0.0] * n
-    # 4) Defuzzifikasi centroid
-    area = trapezoid(agg, y)
-    crisp = trapezoid([agg[i] * y[i] for i in range(n)], y) / area if area > 0 else 0.0
-    return {"y": y, "mu_t": mu_t, "mu_h": mu_h, "fired": fired,
-            "clipped": clipped, "agg": agg, "crisp": crisp}
-
-
-PALETTE = {
-    "rose_quartz": "#F9CBD6",
-    "blush": "#F2AFBC",
-    "red_wine": "#9E182B",
-    "oat_milk": "#F2E0D2",
-    "cream_light": "#FAF2EC",
-    "ink_dark": "#4A151E",
-}
-
-
-def style_axis(ax):
-    ax.set_facecolor(PALETTE["cream_light"])
-    ax.tick_params(colors=PALETTE["ink_dark"], labelsize=8)
-    ax.xaxis.label.set_color(PALETTE["ink_dark"])
-    ax.yaxis.label.set_color(PALETTE["ink_dark"])
-    ax.title.set_color(PALETTE["red_wine"])
-    ax.grid(True, linestyle=":", linewidth=0.6, color=PALETTE["blush"], alpha=0.8)
-    for spine in ax.spines.values():
-        spine.set_color(PALETTE["blush"])
-        spine.set_linewidth(1.0)
-
-
-def curve(f, xs):
-    return [f(v) for v in xs]
-
-
-def make_figure(temp, hum, r):
-    xt, xh, y = linspace(0, 50, 501), linspace(0, 100, 1001), r["y"]
-    fired, n = r["fired"], len(r["fired"])
-    fig, ax = plt.subplots(n + 1, 3, figsize=(12, 2.5 * (n + 1)), squeeze=False)
-    fig.patch.set_facecolor(PALETTE["oat_milk"])
-
-    curve_colors = [PALETTE["blush"], "#C96A7B", PALETTE["red_wine"]]
-
-    for i, (t, h, out, w) in enumerate(fired):
-        for idx, (k, f) in enumerate(TEMP.items()):
-            active = k == t
-            ax[i][0].plot(
-                xt, curve(f, xt),
-                color=PALETTE["red_wine"] if active else curve_colors[idx % 3],
-                lw=1.8 if active else 1.0,
-                alpha=1.0 if active else 0.45
-            )
-        ax[i][0].fill_between(
-            xt, 0, [min(TEMP[t](v), r["mu_t"][t]) for v in xt],
-            color=PALETTE["blush"], alpha=0.55
-        )
-        ax[i][0].axvline(temp, color=PALETTE["red_wine"], ls="--", lw=1.2)
-        ax[i][0].set_title(f"{t} (mu={r['mu_t'][t]:.2f})", fontsize=9, fontweight="bold")
-
-        for idx, (k, f) in enumerate(HUM.items()):
-            active = k == h
-            ax[i][1].plot(
-                xh, curve(f, xh),
-                color=PALETTE["red_wine"] if active else curve_colors[idx % 3],
-                lw=1.8 if active else 1.0,
-                alpha=1.0 if active else 0.45
-            )
-        ax[i][1].fill_between(
-            xh, 0, [min(HUM[h](v), r["mu_h"][h]) for v in xh],
-            color=PALETTE["blush"], alpha=0.55
-        )
-        ax[i][1].axvline(hum, color=PALETTE["red_wine"], ls="--", lw=1.2)
-        ax[i][1].set_title(f"{h} (mu={r['mu_h'][h]:.2f})", fontsize=9, fontweight="bold")
-
-        for idx, (k, f) in enumerate(FAN.items()):
-            active = k == out
-            ax[i][2].plot(
-                y, curve(f, y),
-                color=PALETTE["red_wine"] if active else curve_colors[idx % 3],
-                lw=1.8 if active else 1.0,
-                alpha=1.0 if active else 0.45
-            )
-        ax[i][2].fill_between(y, 0, r["clipped"][i], color=PALETTE["red_wine"], alpha=0.35)
-        ax[i][2].set_title(f"{out} (clip = min = {w:.2f})", fontsize=9, fontweight="bold")
-
-        for a in ax[i]:
-            a.set_ylim(0, 1.05)
-            style_axis(a)
-
-    ax[n][0].axis("off")
-    ax[n][1].axis("off")
-    ax[n][2].plot(y, r["agg"], color=PALETTE["red_wine"], lw=2.0)
-    ax[n][2].fill_between(y, 0, r["agg"], color=PALETTE["blush"], alpha=0.65)
-    ax[n][2].axvline(r["crisp"], color=PALETTE["red_wine"], ls="--", lw=1.5)
-    ax[n][2].set_title(f"Agregasi (max) & centroid = {r['crisp']:.3f}", fontsize=9, fontweight="bold")
-    ax[n][2].set_xlabel("Fan Speed")
-    ax[n][2].set_ylim(0, 1.05)
-    style_axis(ax[n][2])
-
-    fig.tight_layout()
-    return fig
-
-
-def plot_mfs():
-    fig, ax = plt.subplots(1, 3, figsize=(12, 3.0))
-    fig.patch.set_facecolor(PALETTE["oat_milk"])
-    line_palette = ["#D97B8D", PALETTE["red_wine"], "#7A1020"]
-
-    for a, xs, d, title, xl in [
-        (ax[0], linspace(0, 50, 501), TEMP, "IMF Temperature", "Temperature (°C)"),
-        (ax[1], linspace(0, 100, 1001), HUM, "IMF Humidity", "Humidity (%)"),
-        (ax[2], linspace(0, 3, 301), FAN, "OMF Fan Speed", "Fan Speed"),
-    ]:
-        for idx, (k, f) in enumerate(d.items()):
-            a.plot(xs, curve(f, xs), label=k, color=line_palette[idx % 3], lw=2.0)
-        a.set_title(title, fontsize=10, fontweight="bold")
-        a.set_xlabel(xl)
-        a.set_ylim(0, 1.05)
-        style_axis(a)
-        leg = a.legend(fontsize=8, facecolor=PALETTE["rose_quartz"], edgecolor=PALETTE["blush"])
-        for text in leg.get_texts():
-            text.set_color(PALETTE["ink_dark"])
-
-    fig.tight_layout()
-    return fig
-
-
-st.set_page_config(page_title="Fuzzy AC Fan Speed", layout="wide")
-
-st.markdown(f"""
+# =========================================================
+# TEMA PINK BARBIE MENTOK (HOT PINK & BLACK/DARK PURPLE)
+# =========================================================
+st.markdown(
+    """
 <style>
-    .stApp {{
-        background-color: {PALETTE["oat_milk"]};
-        color: {PALETTE["ink_dark"]};
-    }}
-
-    header[data-testid="stHeader"] {{
-        background-color: {PALETTE["oat_milk"]};
-    }}
-
-    section[data-testid="stSidebar"] {{
-        background-color: {PALETTE["rose_quartz"]};
-        border-right: 2px solid {PALETTE["blush"]};
-    }}
-    section[data-testid="stSidebar"] * {{
-        color: {PALETTE["ink_dark"]};
-    }}
-
-    h1, h2, h3 {{
-        color: {PALETTE["red_wine"]} !important;
-        font-weight: 700 !important;
-    }}
-    .stCaption, [data-testid="stCaptionContainer"] {{
-        color: #7A2E3A !important;
-    }}
-
-    div[data-testid="stNumberInput"] input {{
-        background-color: {PALETTE["cream_light"]} !important;
-        color: {PALETTE["red_wine"]} !important;
-        border: 1.5px solid {PALETTE["blush"]} !important;
-        border-radius: 10px !important;
-        font-weight: 600 !important;
-    }}
-    div[data-testid="stNumberInput"] button {{
-        background-color: {PALETTE["blush"]} !important;
-        color: {PALETTE["red_wine"]} !important;
-        border: none !important;
-    }}
-    div[data-testid="stNumberInput"] button:hover {{
-        background-color: {PALETTE["red_wine"]} !important;
-        color: {PALETTE["cream_light"]} !important;
-    }}
-
-    div[data-testid="stMetric"] {{
-        background-color: {PALETTE["rose_quartz"]};
-        border: 1.5px solid {PALETTE["blush"]};
-        border-left: 6px solid {PALETTE["red_wine"]};
-        padding: 16px 20px;
-        border-radius: 16px;
-        box-shadow: 0 4px 12px rgba(158, 24, 43, 0.08);
-    }}
-    div[data-testid="stMetricLabel"] p {{
-        color: {PALETTE["ink_dark"]} !important;
-        font-weight: 600 !important;
-        font-size: 0.92rem !important;
-    }}
-    div[data-testid="stMetricValue"] {{
-        color: {PALETTE["red_wine"]} !important;
-        font-weight: 800 !important;
-    }}
-
-    button[data-baseweb="tab"] {{
-        background-color: {PALETTE["rose_quartz"]} !important;
-        color: {PALETTE["ink_dark"]} !important;
-        border-radius: 12px 12px 0 0 !important;
-        border: 1px solid {PALETTE["blush"]} !important;
-        margin-right: 6px !important;
-        padding: 8px 18px !important;
-        font-weight: 600 !important;
-    }}
-    button[data-baseweb="tab"][aria-selected="true"] {{
-        background-color: {PALETTE["red_wine"]} !important;
-        color: {PALETTE["oat_milk"]} !important;
-        border-color: {PALETTE["red_wine"]} !important;
-    }}
-    div[data-baseweb="tab-highlight"] {{
-        background-color: {PALETTE["red_wine"]} !important;
-    }}
-
-    div[data-testid="stDataFrame"] {{
-        background-color: {PALETTE["cream_light"]};
-        border: 1.5px solid {PALETTE["blush"]};
-        border-radius: 12px;
-        padding: 4px;
-    }}
-
-    div[data-testid="stMarkdownContainer"] .katex-display {{
-        background-color: {PALETTE["rose_quartz"]};
-        border: 1.5px solid {PALETTE["blush"]};
-        border-radius: 14px;
-        padding: 16px;
-        color: {PALETTE["red_wine"]};
-    }}
+.stApp {
+    background-color: #120810;
+    color: #ffd6ec;
+}
+[data-testid="stHeader"] {
+    background-color: #120810;
+}
+[data-testid="stSidebar"] {
+    background-color: #1f0d1a;
+    border-right: 2px solid #ff1493;
+}
+.block-container {
+    padding-top: 1.5rem;
+    padding-bottom: 2rem;
+    max-width: 1800px;
+}
+h1, h2, h3, p, label {
+    color: #ffb3d9 !important;
+}
+[data-testid="stMetricValue"] {
+    color: #ff1493 !important;
+    text-shadow: 0 0 10px rgba(255, 20, 147, 0.5);
+}
+div.stButton > button,
+div.stDownloadButton > button {
+    background-color: #ff1493;
+    color: white;
+    font-weight: bold;
+    border: 2px solid #ff69b4;
+    border-radius: 8px;
+}
+div.stButton > button:hover,
+div.stDownloadButton > button:hover {
+    background-color: #ff69b4;
+    color: white;
+    border: 2px solid #ffffff;
+}
+[data-testid="stVerticalBlockBorderWrapper"] {
+    background-color: #1a0a15;
+    border: 1px solid #ff1493;
+    border-radius: 10px;
+    box-shadow: 0 0 15px rgba(255, 20, 147, 0.15);
+}
+div[data-testid="stDataFrame"] {
+    border: 1px solid #ff1493;
+    border-radius: 8px;
+}
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-st.title("Fuzzy Logic Controller: Fan Speed AC")
-st.caption("Mamdani max–min inference • defuzzifikasi centroid • EB4504 Fundamentals of Intelligent Systems")
+BARBIE_HOT = "#ff1493"  # Deep Pink / Hot Pink khas Barbie
+BARBIE_LIGHT = "#ff69b4"  # Light Hot Pink
+BARBIE_ACCENT = "#ff007f"  # Magenta cetar
+BG = "#120810"
+PANEL = "#1a0a15"
+GRID = "#4a1535"
 
+
+# =========================================================
+# MEMBACA FILE TXT / CSV
+# =========================================================
+def read_signal(uploaded_file):
+  """Membaca satu kolom sinyal dari TXT atau CSV.
+
+  Mendukung pemisah spasi, tab, koma, dan titik koma. Baris yang bukan angka
+  akan diabaikan.
+  """
+  uploaded_file.seek(0)
+
+  content = uploaded_file.getvalue().decode("utf-8-sig", errors="replace")
+
+  values = []
+
+  for line in content.splitlines():
+    line = line.strip()
+
+    if not line or line.startswith("#"):
+      continue
+
+    token = line.replace(",", " ").replace(";", " ").split()
+
+    if not token:
+      continue
+
+    try:
+      value = float(token[0])
+      if np.isfinite(value):
+        values.append(value)
+    except ValueError:
+      continue
+
+  if not values:
+    raise ValueError(
+        "Tidak ditemukan data numerik. Pastikan file berisi angka sinyal."
+    )
+
+  return np.asarray(values, dtype=float)
+
+
+# =========================================================
+# DATA CONTOH UNTUK PREVIEW
+# =========================================================
+def create_demo_data():
+  n = 6500
+  heel = np.zeros(n)
+  toe = np.zeros(n)
+
+  cycles = [
+      (350, 220, 1.15),
+      (1350, 250, 2.00),
+      (2350, 260, 1.85),
+      (3350, 240, 1.90),
+      (4350, 260, 1.95),
+      (5350, 280, 1.80),
+  ]
+
+  for start, width, amp in cycles:
+    end = min(start + width, n)
+    idx = np.arange(start, end)
+    phase = (idx - start) / width
+
+    heel[idx] = amp * np.sin(np.pi * np.clip(phase, 0, 1)) ** 1.2
+
+    toe_start = start + 90
+    toe_end = min(start + width + 260, n)
+
+    idx_toe = np.arange(toe_start, toe_end)
+    phase_toe = (idx_toe - toe_start) / (width + 170)
+
+    toe[idx_toe] = (
+        amp * 0.85 * np.sin(np.pi * np.clip(phase_toe, 0, 1)) ** 1.3
+    )
+
+  return heel, toe
+
+
+# =========================================================
+# SIDEBAR: INPUT DATA
+# =========================================================
 with st.sidebar:
-    st.header("Input Parameter")
-    temp = st.number_input(
-        "Temperature (°C)",
-        min_value=0.0,
-        max_value=50.0,
-        value=32.9,
-        step=0.1,
-        format="%.1f",
-    )
-    hum = st.number_input(
-        "Humidity (%)",
-        min_value=0.0,
-        max_value=100.0,
-        value=64.0,
-        step=1.0,
-        format="%.1f",
-    )
-    st.markdown("---")
-    st.markdown("**Rule Base**")
-    st.dataframe(
-        [{"Temp \\ Hum": t, **{h: RULES[(t, h)] for h in HUM}} for t in TEMP],
-        hide_index=True,
-        use_container_width=True,
-    )
+  st.markdown(
+      "<h2 style='color:#ff1493'>💖 Barbie Input Data</h2>",
+      unsafe_allow_html=True,
+  )
 
-res = infer(temp, hum)
+  heel_file = st.file_uploader(
+      "Upload Heel Signal", type=["txt", "csv"], key="heel_file"
+  )
 
-c1, c2, c3 = st.columns(3)
-c1.metric("Temperature", f"{temp:.1f} °C")
-c2.metric("Humidity", f"{hum:.1f} %")
-c3.metric("Fan Speed (Centroid)", f"{res['crisp']:.4f}")
+  toe_file = st.file_uploader(
+      "Upload Toe Signal", type=["txt", "csv"], key="toe_file"
+  )
 
-st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+  st.caption(
+      "Upload Heel123.txt dan Toe123.txt secara terpisah. "
+      "Gunakan file berisi satu nilai sinyal per baris."
+  )
 
-tab1, tab2, tab3 = st.tabs(["Proses inferensi", "Langkah perhitungan", "Membership function"])
+  st.divider()
 
-with tab1:
-    if res["fired"]:
-        st.pyplot(make_figure(temp, hum, res))
-    else:
-        st.warning("Tidak ada rule yang aktif untuk input ini.")
+  st.markdown(
+      "<h3 style='color:#ff1493'>Pengaturan Grafik</h3>", unsafe_allow_html=True
+  )
 
-with tab2:
-    st.subheader("1. Fuzzifikasi")
-    a, b = st.columns(2)
-    a.dataframe([{"Set": k, "mu": round(v, 4)} for k, v in res["mu_t"].items()], hide_index=True, use_container_width=True)
-    b.dataframe([{"Set": k, "mu": round(v, 4)} for k, v in res["mu_h"].items()], hide_index=True, use_container_width=True)
-    st.subheader("2. Rule aktif (AND = min)")
-    if res["fired"]:
-        st.dataframe(
-            [{"Rule": f"IF {t} AND {h} THEN {o}", "min(mu_T, mu_H)": round(w, 4)} for t, h, o, w in res["fired"]],
-            hide_index=True,
-            use_container_width=True,
+  show_grid = st.checkbox("Tampilkan grid", value=True)
+
+  line_width = st.slider(
+      "Ketebalan garis", min_value=1, max_value=5, value=2
+  )
+
+  signal_window = st.selectbox(
+      "Jumlah sampel pada tampilan", [500, 1000, 2000, 3000, 5000], index=4
+  )
+
+  show_table_rows = st.selectbox("Jumlah baris tabel", [10, 25, 50, 100], index=1)
+
+
+# =========================================================
+# LOAD DATA
+# =========================================================
+using_demo = False
+
+if heel_file is not None and toe_file is not None:
+  try:
+    heel_raw = read_signal(heel_file)
+    toe_raw = read_signal(toe_file)
+
+    if len(heel_raw) != len(toe_raw):
+      st.warning(
+          f"Panjang sinyal berbeda: Heel = {len(heel_raw):,}, "
+          f"Toe = {len(toe_raw):,}. "
+          "Analisis menggunakan jumlah sampel yang sama."
+      )
+
+    n = min(len(heel_raw), len(toe_raw))
+    heel = heel_raw[:n]
+    toe = toe_raw[:n]
+
+    st.success(f"Data asli berhasil dimuat: {n:,} sampel.")
+
+  except Exception as error:
+    st.error(f"Gagal membaca file: {error}")
+    heel, toe = create_demo_data()
+    n = len(heel)
+    using_demo = True
+
+elif heel_file is None and toe_file is None:
+  heel, toe = create_demo_data()
+  n = len(heel)
+  using_demo = True
+
+  st.info(
+      "Upload file Heel dan Toe di sidebar. "
+      "Grafik contoh ditampilkan sebelum file tersedia."
+  )
+
+else:
+  heel, toe = create_demo_data()
+  n = len(heel)
+  using_demo = True
+
+  st.warning(
+      "Kedua file harus diunggah agar analisis menggunakan "
+      "data asli. Untuk sementara ditampilkan data contoh."
+  )
+
+
+# =========================================================
+# HEADER
+# =========================================================
+st.markdown(
+    "<h1 style='color:#ff1493; text-align:center;'>✨ 💖 GAIT SIGNAL ANALYSIS: BARBIE EDITION 💖 ✨</h1>",
+    unsafe_allow_html=True,
+)
+
+st.caption(
+    "Heel–Toe Signal | Cross Correlation | Normalization (Super Fabulous)"
+)
+
+if using_demo:
+  st.info("Mode preview: hasil di bawah belum merupakan analisis file gait asli.")
+
+
+# =========================================================
+# CROSS CORRELATION
+# =========================================================
+x = heel - np.mean(heel)
+y = toe - np.mean(toe)
+
+lags = np.arange(-(n - 1), n)
+rxy = np.correlate(x, y, mode="full")
+
+energy = np.sqrt(np.sum(x ** 2) * np.sum(y ** 2))
+if energy > 0:
+  rxy_norm = rxy / energy
+else:
+  rxy_norm = np.zeros_like(rxy, dtype=float)
+
+zero_index = n - 1
+peak_positive_idx = int(np.argmax(rxy_norm))
+peak_positive_lag = int(lags[peak_positive_idx])
+peak_positive_value = float(rxy_norm[peak_positive_idx])
+
+peak_abs_idx = int(np.argmax(np.abs(rxy_norm)))
+peak_abs_lag = int(lags[peak_abs_idx])
+peak_abs_value = float(rxy_norm[peak_abs_idx])
+
+zero_rxy = float(rxy[zero_index])
+zero_norm = float(rxy_norm[zero_index])
+
+
+# =========================================================
+# SLIDER 1: LAG YANG DIPILIH
+# =========================================================
+st.markdown(
+    "<h3 style='color:#ff1493'>Pengaturan Lag</h3>", unsafe_allow_html=True
+)
+
+selected_lag = st.slider(
+    "Pergeseran sinyal: kiri = lag negatif, tengah = 0, kanan = lag positif",
+    min_value=-(n - 1),
+    max_value=n - 1,
+    value=0,
+    step=1,
+    key="selected_lag",
+)
+
+sample_axis = np.arange(n)
+toe_axis = sample_axis + selected_lag
+corr_idx = selected_lag + zero_index
+
+selected_rxy = float(rxy[corr_idx])
+selected_norm = float(rxy_norm[corr_idx])
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Lag Terpilih", f"{selected_lag:+d}")
+m2.metric("Cross Correlation", f"{selected_rxy:.4f}")
+m3.metric("Normalized Rxy", f"{selected_norm:.4f}")
+m4.metric("Lag Puncak Absolut", f"{peak_abs_lag:+d}")
+
+
+# =========================================================
+# SLIDER 2: RENTANG TAMPILAN SINYAL
+# =========================================================
+st.markdown(
+    "<h3 style='color:#ff1493'>Rentang Tampilan Gait Signal</h3>",
+    unsafe_allow_html=True,
+)
+
+window_size = min(signal_window, n)
+max_start = max(n - window_size, 0)
+
+start_idx = st.slider(
+    "Geser untuk melihat siklus gait pada sampel yang berbeda",
+    min_value=0,
+    max_value=max_start,
+    value=min(st.session_state.get("gait_start", 0), max_start),
+    step=max(1, min(50, max_start or 1)),
+    key="gait_start",
+)
+
+end_idx = min(start_idx + window_size, n)
+heel_view = heel[start_idx:end_idx]
+toe_view = toe[start_idx:end_idx]
+
+sample_view = np.arange(start_idx, end_idx)
+toe_view_axis = sample_view + selected_lag
+
+
+# =========================================================
+# FUNGSI FORMAT GRAFIK
+# =========================================================
+def chart_layout(
+    fig,
+    title,
+    x_title,
+    y_title,
+    height=300,
+    x_range=None,
+    y_range=None,
+):
+  fig.update_layout(
+      title=dict(
+          text=title,
+          x=0.5,
+          font=dict(size=15, color=BARBIE_LIGHT, family="Arial Black"),
+      ),
+      height=height,
+      margin=dict(l=55, r=25, t=50, b=50),
+      paper_bgcolor=PANEL,
+      plot_bgcolor=BG,
+      font=dict(family="Arial", size=11, color="#ffd6ec"),
+      legend=dict(orientation="h", y=1.12, x=1, xanchor="right"),
+      xaxis=dict(
+          title=x_title,
+          showgrid=show_grid,
+          gridcolor=GRID,
+          zeroline=True,
+          zerolinecolor="#ff69b4",
+          range=x_range,
+      ),
+      yaxis=dict(
+          title=y_title,
+          showgrid=show_grid,
+          gridcolor=GRID,
+          zeroline=True,
+          zerolinecolor="#ff69b4",
+          range=y_range,
+      ),
+  )
+  return fig
+
+
+# =========================================================
+# LAYOUT UTAMA
+# =========================================================
+left, right = st.columns([1.65, 1], gap="medium")
+
+
+# =========================================================
+# KOLOM KIRI: TIGA GRAFIK
+# =========================================================
+with left:
+
+  # CHART 1: GAIT SIGNAL (Hot Pink vs Neon White/Cyan terang untuk kontras maksimal)
+  with st.container(border=True):
+    fig1 = go.Figure()
+    fig1.add_trace(
+        go.Scatter(
+            x=sample_view,
+            y=heel_view,
+            mode="lines",
+            name="Heel (x)",
+            line=dict(color="#ff1493", width=line_width),  # Hot Pink Barbie
         )
-    st.subheader("3. Agregasi (max) dan defuzzifikasi centroid")
-    st.latex(r"y^* = \frac{\int y\,\mu(y)\,dy}{\int \mu(y)\,dy} = " + f"{res['crisp']:.4f}")
+    )
+    fig1.add_trace(
+        go.Scatter(
+            x=toe_view_axis,
+            y=toe_view,
+            mode="lines",
+            name="Toe (y)",
+            line=dict(
+                color="#00ffff", width=line_width
+            ),  # Kontras Cyan Terang ala Yas Queen
+        )
+    )
+    fig1.add_vline(
+        x=start_idx, line_color="#ff69b4", line_dash="dot", line_width=1
+    )
+    fig1 = chart_layout(
+        fig1,
+        "Gait Signal",
+        "Sample Number",
+        "Amplitude",
+        height=310,
+        x_range=[start_idx, end_idx - 1],
+    )
+    st.plotly_chart(
+        fig1, use_container_width=True, config={"displayModeBar": False}
+    )
+    st.caption(
+        f"Menampilkan sampel {start_idx:,}–"
+        f"{end_idx - 1:,} dari {n:,} sampel. "
+        f"Toe digeser sebesar {selected_lag:+d} sampel."
+    )
 
-with tab3:
-    st.pyplot(plot_mfs())
+  # CHART 2: CROSS CORRELATION
+  with st.container(border=True):
+    fig2 = go.Figure()
+    fig2.add_trace(
+        go.Scatter(
+            x=lags,
+            y=rxy,
+            mode="lines",
+            name="Rxy",
+            line=dict(color="#ff1493", width=line_width),
+        )
+    )
+    fig2.add_vline(
+        x=selected_lag, line_color="#ff69b4", line_dash="dash", line_width=2
+    )
+    fig2.add_trace(
+        go.Scatter(
+            x=[selected_lag],
+            y=[selected_rxy],
+            mode="markers",
+            name="Lag terpilih",
+            marker=dict(color="#ff69b4", size=10),
+        )
+    )
+    fig2 = chart_layout(
+        fig2, "Cross Correlation", "Index Time Lag (L)", "Rxy Value", height=310
+    )
+    st.plotly_chart(
+        fig2, use_container_width=True, config={"displayModeBar": False}
+    )
+    st.caption("Lag negatif di kiri, lag 0 di tengah, lag positif di kanan.")
+
+  # CHART 3: NORMALIZATION
+  with st.container(border=True):
+    fig3 = go.Figure()
+    fig3.add_trace(
+        go.Scatter(
+            x=lags,
+            y=rxy_norm,
+            mode="lines",
+            name="Normalized Rxy",
+            line=dict(color="#ff1493", width=line_width),
+        )
+    )
+    fig3.add_hline(y=0, line_color="#ff69b4", line_width=1)
+    fig3.add_vline(
+        x=selected_lag, line_color="#ff69b4", line_dash="dash", line_width=2
+    )
+    fig3.add_trace(
+        go.Scatter(
+            x=[selected_lag],
+            y=[selected_norm],
+            mode="markers",
+            name="Lag terpilih",
+            marker=dict(color="#ff69b4", size=10),
+        )
+    )
+    fig3 = chart_layout(
+        fig3,
+        "Normalization",
+        "Index Time Lag (L)",
+        "Normalized Rxy",
+        height=310,
+    )
+    st.plotly_chart(
+        fig3, use_container_width=True, config={"displayModeBar": False}
+    )
+
+
+# =========================================================
+# KOLOM KANAN: DATA NUMERIK
+# =========================================================
+with right:
+  st.markdown(
+      "<h3 style='color:#ff1493;text-align:center'>"
+      "Data Numerik</h3>",
+      unsafe_allow_html=True,
+  )
+
+  # TABEL SINYAL
+  with st.container(border=True):
+    st.markdown(
+        "<p style='color:#ff1493;font-weight:bold'>" "Heel dan Toe</p>",
+        unsafe_allow_html=True,
+    )
+    table_start = min(start_idx, max(n - 1, 0))
+    table_end = min(table_start + show_table_rows, n)
+
+    signal_table = pd.DataFrame({
+        "Index": np.arange(table_start, table_end),
+        "Heel (x)": heel[table_start:table_end],
+        "Toe (y)": toe[table_start:table_end],
+    })
+
+    st.dataframe(
+        signal_table,
+        height=320,
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(f"Indeks {table_start}–{max(table_start, table_end - 1)}")
+
+  # TABEL CROSS CORRELATION
+  with st.container(border=True):
+    st.markdown(
+        "<p style='color:#ff1493;font-weight:bold'>"
+        "Cross Correlation Values</p>",
+        unsafe_allow_html=True,
+    )
+    center = corr_idx
+    table_corr_start = max(0, center - show_table_rows // 2)
+    table_corr_end = min(len(lags), table_corr_start + show_table_rows)
+
+    corr_table = pd.DataFrame({
+        "Lag": lags[table_corr_start:table_corr_end],
+        "Rxy": rxy[table_corr_start:table_corr_end],
+        "Normalized Rxy": rxy_norm[table_corr_start:table_corr_end],
+    })
+
+    st.dataframe(
+        corr_table,
+        height=320,
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(f"Nilai ditampilkan di sekitar lag {selected_lag:+d}.")
+
+  # INFORMASI KORELASI
+  with st.container(border=True):
+    st.markdown(
+        "<p style='color:#ff1493;font-weight:bold'>" "Ringkasan Analisis</p>",
+        unsafe_allow_html=True,
+    )
+    st.write(f"**Lag saat ini:** {selected_lag:+d}")
+    st.write(f"**Normalized Rxy saat ini:** {selected_norm:.5f}")
+    st.write(f"**Lag puncak positif:** {peak_positive_lag:+d}")
+    st.write(f"**Nilai puncak positif:** {peak_positive_value:.5f}")
+    st.write(f"**Lag puncak absolut:** {peak_abs_lag:+d}")
+    st.write(f"**Nilai pada lag 0:** {zero_norm:.5f}")
+
+    if abs(selected_norm) >= 0.7:
+      st.success("Korelasi ternormalisasi relatif kuat pada lag terpilih.")
+    elif abs(selected_norm) >= 0.3:
+      st.info("Korelasi ternormalisasi sedang pada lag terpilih.")
+    else:
+      st.warning("Korelasi ternormalisasi relatif rendah pada lag terpilih.")
+
+  # DOWNLOAD HASIL
+  full_corr_table = pd.DataFrame(
+      {"Lag": lags, "Rxy": rxy, "Normalized Rxy": rxy_norm}
+  )
+  st.download_button(
+      "⬇️ Download Cross Correlation",
+      data=full_corr_table.to_csv(index=False).encode("utf-8"),
+      file_name="cross_correlation.csv",
+      mime="text/csv",
+      use_container_width=True,
+  )
+
+  full_signal_table = pd.DataFrame(
+      {"Index": np.arange(n), "Heel (x)": heel, "Toe (y)": toe}
+  )
+  st.download_button(
+      "⬇️ Download Sinyal",
+      data=full_signal_table.to_csv(index=False).encode("utf-8"),
+      file_name="gait_signal.csv",
+      mime="text/csv",
+      use_container_width=True,
+  )
+
+# =========================================================
+# CATATAN METODE
+# =========================================================
+st.divider()
+st.caption(
+    "Metode: cross-correlation dihitung dari sinyal Heel dan Toe "
+    "yang dikurangi rata-ratanya. Normalized Rxy dibagi akar "
+    "hasil kali energi kedua sinyal. Nilai ini berada pada "
+    "rentang -1 hingga +1."
+)
